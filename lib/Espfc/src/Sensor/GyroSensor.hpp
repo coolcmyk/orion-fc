@@ -47,6 +47,7 @@ private:
   float _rpm_max_freq;
   float _rpm_q;
 
+  uint32_t _calibrationTicks = 0;
   Model& _model;
   Device::GyroDevice* _gyro;
 

@@ -1085,6 +1085,92 @@ void handleEmote(Espfc::Model& model, Espfc::CliCmd& cmd, Stream::Printer& s)
 
 } // namespace
 
+
+#if defined(ESP32P4)
+extern "C" int orion_i2c_read_reg(unsigned char addr, unsigned char reg, unsigned char* out, unsigned int len);
+
+namespace {
+
+// i2c rd <addr> <reg>: one register read, for identifying an unknown sensor.
+void handleI2cDiag(Espfc::CliCmd& cmd, Stream::Printer& s)
+{
+  const char* sub = cmd.args[1];
+  if (!sub || std::strcmp(sub, "rd") != 0 || !cmd.args[2] || !cmd.args[3])
+  {
+    s.println("usage: i2c rd <addr> <reg>   (both hex, e.g. i2c rd 68 75)");
+    return;
+  }
+  const unsigned addr = strtoul(cmd.args[2], nullptr, 16);
+  const unsigned reg = strtoul(cmd.args[3], nullptr, 16);
+  unsigned char value = 0;
+  if (orion_i2c_read_reg(addr, reg, &value, 1) != 0)
+  {
+    s.println("read failed");
+    return;
+  }
+  s.print("0x"); s.print(int(addr)); s.print(" reg 0x"); s.print(int(reg));
+  s.print(" = 0x"); s.println(int(value));
+}
+
+} // namespace
+#endif
+
+
+namespace {
+
+// bench arm | disarm | throttle <us> | stop
+// Drives the MSP input source from the CLI so the PID loop can be exercised
+// without an external RC stream (the loop keeps re-injecting the values).
+void handleBench(Espfc::Model& model, Espfc::CliCmd& cmd, Stream::Printer& s)
+{
+  auto& bench = model.state.bench;
+  const char* sub = cmd.args[1];
+  if (!sub)
+  {
+    s.print("bench: "); s.print(bench.active ? "active" : "idle");
+    s.print(" throttle "); s.print(int(bench.ch[2]));
+    s.print(" arm switch "); s.println(int(bench.ch[4]));
+    return;
+  }
+  if (std::strcmp(sub, "arm") == 0)
+  {
+    bench.ch[2] = 1000;              // arm only with throttle low
+    bench.ch[4] = 1800;              // AUX1 inside the default ARM range
+    bench.active = 1;
+    // A board that booted without an RC link parks in "rescue config" after
+    // rescue_config_delay and reports it as REBOOT_REQUIRED, which blocks arming.
+    // Bench sticks are a live stream, so that state no longer applies.
+    model.state.mode.rescueConfigMode = RESCUE_CONFIG_DISABLED;
+    s.println("bench: arm switch high, throttle 1000 (watch the flags)");
+  }
+  else if (std::strcmp(sub, "disarm") == 0)
+  {
+    bench.ch[4] = 1000;
+    bench.ch[2] = 1000;
+    s.println("bench: disarmed");
+  }
+  else if (std::strcmp(sub, "throttle") == 0)
+  {
+    if (!cmd.args[2]) { s.println("usage: bench throttle <us>"); return; }
+    const long us = strtol(cmd.args[2], nullptr, 10);
+    bench.ch[2] = uint16_t(std::clamp<long>(us, 1000, 2000));
+    s.print("bench: throttle "); s.println(int(bench.ch[2]));
+  }
+  else if (std::strcmp(sub, "stop") == 0)
+  {
+    bench.ch[2] = 1000;
+    bench.ch[4] = 1000;
+    bench.active = 0;
+    s.println("bench: off");
+  }
+  else
+  {
+    s.println("usage: bench arm|disarm|throttle <us>|stop");
+  }
+}
+
+} // namespace
+
 bool Cli::process(const char c, CliCmd& cmd, Stream::Printer& stream)
 {
   // configurator handshake
@@ -1523,6 +1609,18 @@ void Cli::execute(CliCmd& cmd, Stream::Printer& s)
   {
     _model.load();
     s.println("OK");
+  }
+  else if (std::strcmp(cmd.args[0], "bench") == 0)
+  {
+    handleBench(_model, cmd, s);
+  }
+  else if (std::strcmp(cmd.args[0], "i2c") == 0)
+  {
+#if defined(ESP32P4)
+    handleI2cDiag(cmd, s);
+#else
+    s.println("i2c diagnostics are only available on the P4 port");
+#endif
   }
   else if (std::strcmp(cmd.args[0], "emote") == 0)
   {

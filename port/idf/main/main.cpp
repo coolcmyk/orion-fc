@@ -24,6 +24,7 @@ extern "C" void app_main(void) {
   ESP_LOGI(TAG, "config load: %d", load);
   const int begin = fc.begin();
   ESP_LOGI(TAG, "begin: %d", begin);
+  Orion::setCliModel(&fc.model());
   Orion::verifyOtaBoot(load > 0 && begin > 0, otaServerReady);
 
   // Serve the App's MSP over the WiFi socket, sharing the FC's model.

@@ -13,6 +13,9 @@ import time
 
 OTA_PORT = 8266
 MAX_IMAGE_SIZE = 0x3F0000
+MIN_CHUNK_SIZE = 4096
+START_CHUNK_SIZE = 8192
+DEFAULT_CHUNK_SIZE = 32768
 APP_DESCRIPTION_OFFSET = 24 + 8
 APP_DESCRIPTION_MAGIC = b"\x32\x54\xcd\xab"
 PROJECT_NAME = b"espfc_p4_port"
@@ -77,10 +80,12 @@ def paced_chunks(image):
 
 
 class Controller:
-    def __init__(self, host, port, slow_link=False):
+    def __init__(self, host, port, slow_link=False, chunk_size=None):
         self.host = host
         self.port = port
         self.slow_link = slow_link
+        self.chunk_size = chunk_size
+        self.chunk_delay = 0.0
 
     def request(self, method, suffix, body=None, headers=None, timeout=4):
         connection_type = http.client.HTTPConnection
@@ -146,7 +151,8 @@ def confirmed_offset(reply, image, digest, accept_different=False):
 
 
 def send_chunks(controller, image, key, digest, nonce, offset):
-    chunk_size = 4096
+    chunk_size = controller.chunk_size or (4096 if controller.slow_link else START_CHUNK_SIZE)
+    good_chunks = 0
     last_advance = time.monotonic()
     while offset < len(image):
         data = image[offset:offset + chunk_size]
@@ -161,9 +167,14 @@ def send_chunks(controller, image, key, digest, nonce, offset):
             "X-Orion-Auth": authorization(key, "chunk", nonce, details),
         }
         try:
-            reply = controller.request("POST", "chunk", data, headers, timeout=14)
-        except (OSError, http.client.HTTPException, HttpError) as error:
-            if isinstance(error, HttpError) and error.status not in (408, 409, 503):
+            reply = controller.request("POST", "chunk", data, headers, timeout=20)
+        except HttpError as error:
+            if error.status == 400 and chunk_size > MIN_CHUNK_SIZE:
+                # Older firmware caps the chunk size: back off and retry this offset.
+                chunk_size = max(MIN_CHUNK_SIZE, chunk_size // 2)
+                print(f"Controller refused a {len(data):,}-byte chunk; retrying at {chunk_size:,}", flush=True)
+                continue
+            if error.status not in (408, 409, 503):
                 raise
             if offset + len(data) == len(image):
                 # A successful final write can reset the controller before the response arrives.
@@ -176,7 +187,7 @@ def send_chunks(controller, image, key, digest, nonce, offset):
             try:
                 reply = controller.request("GET", "progress")
             except (OSError, http.client.HTTPException):
-                if time.monotonic() - last_advance > 105:
+                if time.monotonic() - last_advance > 15:
                     raise LinkStalled(f"connection stalled at {offset:,} bytes") from error
                 time.sleep(0.5)
                 continue
@@ -188,7 +199,7 @@ def send_chunks(controller, image, key, digest, nonce, offset):
                 return  # The firmware has rebooted. Verify its image before reporting success.
             raise LinkStalled("controller restarted during the upload")
         if next_offset == offset:
-            if time.monotonic() - last_advance > 105:
+            if time.monotonic() - last_advance > 15:
                 raise LinkStalled(f"update stalled at {offset:,} bytes")
             time.sleep(0.5)
             continue
@@ -266,12 +277,17 @@ def main():
     parser.add_argument("--port", type=int, default=OTA_PORT)
     parser.add_argument("--key-file", type=Path, help="read the key from this file instead of prompting")
     parser.add_argument("--slow-link", action="store_true", help="pace the upload in small packets")
+    parser.add_argument("--chunk-size", type=int, help="fixed chunk size in bytes (default: ramp 8K to 32K)")
+    parser.add_argument("--chunk-delay-ms", type=float, help="gap between chunks in ms (default 0)")
     args = parser.parse_args()
 
     try:
         image = args.image.read_bytes()
         secret = args.key_file.read_text() if args.key_file else getpass.getpass("OTA key: ")
-        update(Controller(args.host, args.port, args.slow_link), image, decode_hex(secret.strip()))
+        controller = Controller(args.host, args.port, args.slow_link, args.chunk_size)
+        if args.chunk_delay_ms:
+            controller.chunk_delay = args.chunk_delay_ms / 1000.0
+        update(controller, image, decode_hex(secret.strip()))
     except (OSError, ValueError, http.client.HTTPException) as error:
         print(f"OTA failed: {error}", file=sys.stderr)
         return 1

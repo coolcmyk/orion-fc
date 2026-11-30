@@ -1,4 +1,5 @@
 #include "Espfc.hpp"
+#include "Device/Input/InputMsp.hpp"
 #include "Debug_Espfc.hpp"
 #include "Hal/FastCode.hpp"
 #include "Hal/Platform.hpp"
@@ -7,8 +8,9 @@
 namespace Espfc {
 
 // The App's motor test (MSP_SET_MOTOR) is stopped this long after the last
-// command, so a forgotten host cannot leave the ESCs spinning.
-static constexpr uint32_t MOTOR_TEST_TIMEOUT_MS = 5000;
+// command, so a forgotten host cannot leave the ESCs spinning. The Configurator
+// only re-sends on slider movement, so this must outlast a hover test.
+static constexpr uint32_t MOTOR_TEST_TIMEOUT_MS = 60000;
 
 Espfc::Espfc()
     : _hardware{_model}, _controller{_model}, _telemetry{_model}, _input{_model, _telemetry}, _actuator{_model},
@@ -62,6 +64,12 @@ int FAST_CODE_ATTR Espfc::update(bool externalTrigger)
     if (!_model.state.gyro.timer.check()) return 0;
   }
   Utils::Stats::Measure measure(_model.state.stats, COUNTER_CPU_0);
+
+  // Bench sticks (CLI "bench"): re-inject each loop so InputMsp never times out.
+  if (_model.state.bench.active)
+  {
+    Device::Input::InputMsp::setChannels(_model.state.bench.ch, 16);
+  }
 
   // Sequential motor test (CLI "mtest seq"): advance one output every 2 s.
   if (_model.state.output.seqActive)

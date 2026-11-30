@@ -9,6 +9,8 @@
 #include <cstring>
 
 #include "Model.hpp"
+#include "Connect/Cli.hpp"
+#include "Stream/ReadWritable.hpp"
 #include "bootloader_random.h"
 #include "esp_app_desc.h"
 #include "esp_attr.h"
@@ -18,6 +20,7 @@
 #include "esp_partition.h"
 #include "esp_random.h"
 #include "esp_system.h"
+#include "esp_heap_caps.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -34,10 +37,34 @@ extern "C" {
 namespace {
 
 constexpr char TAG[] = "orion_ota";
+
+// CLI over the OTA transport: the MSP TCP listener can die, the HTTP server keeps
+// running, so bench commands (motor test, PID set) stay reachable either way.
+class MemoryStream : public Espfc::Stream::ReadWritable {
+public:
+  void begin(const Hal::SerialDeviceConfig &) override {}
+  void updateBaudRate(int) override {}
+  int available() override { return 0; }
+  int read() override { return -1; }
+  size_t readMany(uint8_t *, size_t) override { return 0; }
+  int peek() override { return -1; }
+  size_t write(uint8_t c) override { out.push_back(char(c)); return 1; }
+  size_t write(const uint8_t *data, size_t len) override {
+    out.append(reinterpret_cast<const char *>(data), len);
+    return len;
+  }
+  int availableForWrite() override { return 512; }
+  void flush() override {}
+  bool isTxFifoEmpty() override { return true; }
+  std::string out;
+};
+
+Espfc::Model *cliModel = nullptr;
+Espfc::Connect::Cli *cliInstance = nullptr;
 constexpr int SERVER_PORT = 8266;
 constexpr int64_t SECOND = 1000000;
 constexpr TickType_t MAINTENANCE_IDLE_TICKS = pdMS_TO_TICKS(120000);
-constexpr size_t MAX_CHUNK_SIZE = 8192;
+constexpr size_t MAX_CHUNK_SIZE = 32768;
 constexpr size_t CHECKPOINT_INTERVAL = 32768;
 constexpr char CHECKPOINT_NAMESPACE[] = "orion_ota";
 constexpr char CHECKPOINT_KEY[] = "upload_v1";
@@ -362,6 +389,17 @@ esp_err_t receiveChunk(httpd_req_t* req) {
   const size_t size = req->content_len;
   if (!target || !sizeHeader(req, "X-Orion-Offset", offset) || !sizeHeader(req, "X-Orion-Size", total) ||
       total > target->size || offset >= total || !size || size > MAX_CHUNK_SIZE || size > total - offset) {
+    // Read the body before closing; otherwise the socket is reset mid-send and the
+    // client never sees which limit it hit.
+    unsigned char discard[1024];
+    size_t unread = req->content_len;
+    const int64_t drainDeadline = esp_timer_get_time() + 3 * SECOND / 1000;
+    while (unread && esp_timer_get_time() < drainDeadline) {
+      const int got = httpd_req_recv(req, reinterpret_cast<char*>(discard),
+                                     std::min(unread, sizeof(discard)));
+      if (got <= 0) break;
+      unread -= got;
+    }
     return reject(req, "400 Bad Request", "Invalid firmware chunk range");
   }
 
@@ -442,6 +480,8 @@ esp_err_t receiveChunk(httpd_req_t* req) {
 
   transfer.offset += size;
   lastProgress.store(xTaskGetTickCount());
+  // Flash writes hold the CPU long enough to stall the C6 SDIO link; yield a tick.
+  vTaskDelay(1);
   if (transfer.offset < transfer.total) {
     const size_t aligned = transfer.offset - transfer.offset % target->erase_size;
     if (aligned - transfer.checkpoint >= CHECKPOINT_INTERVAL) {
@@ -483,9 +523,78 @@ esp_err_t receiveChunk(httpd_req_t* req) {
   esp_restart();
 }
 
+esp_err_t runCliCommand(httpd_req_t* req) {
+  if (!cliModel) return reject(req, "503 Service Unavailable", "CLI is not ready yet");
+  if (!key.size()) return reject(req, "503 Service Unavailable", "OTA key not provisioned");
+
+  HexDigest supplied{};
+  Digest given{};
+  if (httpd_req_get_hdr_value_str(req, "X-Orion-Key", supplied.data(), supplied.size()) != ESP_OK ||
+      !decodeHex(supplied.data(), given) || mbedtls_ct_memcmp(given.data(), key.data(), given.size()) != 0) {
+    return reject(req, "401 Unauthorized", "Invalid key");
+  }
+  if (req->content_len == 0 || req->content_len > 256) {
+    return reject(req, "413 Content Too Large", "Command must be 1..256 bytes");
+  }
+
+  char command[257]{};
+  int received = 0;
+  while (received < int(req->content_len)) {
+    const int got = httpd_req_recv(req, command + received, req->content_len - received);
+    if (got <= 0) return reject(req, "408 Request Timeout", "Incomplete command");
+    received += got;
+  }
+  for (int i = 0; i < received; ++i) {
+    if (command[i] < 0x20 || command[i] > 0x7e) return reject(req, "400 Bad Request", "Printable ASCII only");
+  }
+
+  MemoryStream stream;
+  Espfc::CliCmd cmd;
+  Espfc::Stream::Printer printer(stream);
+  for (const char c : std::string("#\n") + command + "\n") {
+    cliInstance->process(c, cmd, printer);
+  }
+  // Leave CLI mode with CTRL-D: it clears ARMING_DISABLED_CLI without the reboot
+  // that the "exit" command triggers.
+  const char ctrlD = 0x04;
+  cliInstance->process(ctrlD, cmd, printer);
+  httpd_resp_set_type(req, "text/plain");
+  httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+  return httpd_resp_send(req, stream.out.data(), stream.out.size());
+}
+
+esp_err_t showDiagnostics(httpd_req_t* req) {
+  char text[512]{};
+  const int size = std::snprintf(
+      text, sizeof(text),
+      "image %s\nuptime %lld ms\nheap %u free, %u min\nlistener %s, last_errno %d, recreations %u\n"
+      "client_fd %d\nwifi %s\ncli %s\n",
+      encodeHex(esp_app_get_description()->app_elf_sha256).data(),
+      static_cast<long long>(esp_timer_get_time() / 1000),
+      static_cast<unsigned>(esp_get_free_heap_size()),
+      static_cast<unsigned>(esp_get_minimum_free_heap_size()),
+      wifi_bridge_listener_state() ? "listening" : "down", wifi_bridge_last_error(),
+      wifi_bridge_attempts(), wifi_bridge_client_fd(),
+      wifi_bridge_has_ip() ? "joined" : "not joined", cliModel ? "ready" : "not ready");
+  httpd_resp_set_type(req, "text/plain");
+  httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+  return httpd_resp_send(req, text, size > 0 ? size : 0);
+}
+
+void showText(httpd_req_t* req, int status, const char* body) {
+  httpd_resp_set_status(req, status == 200 ? "200 OK" : "409 Conflict");
+  httpd_resp_set_type(req, "text/plain");
+  httpd_resp_sendstr(req, body);
+}
+
 } // namespace
 
 namespace Orion {
+
+void setCliModel(Espfc::Model* model) {
+  cliModel = model;
+  if (model && !cliInstance) cliInstance = new Espfc::Connect::Cli(*model);
+}
 
 bool startOta() {
   maintenance = esp_reset_reason() == ESP_RST_SW && maintenanceMarker == MAINTENANCE_MAGIC;
@@ -517,7 +626,7 @@ bool startOta() {
   httpd_config_t config = HTTPD_DEFAULT_CONFIG();
   config.server_port = SERVER_PORT;
   config.stack_size = 8192;
-  config.recv_wait_timeout = 5;
+  config.recv_wait_timeout = 10;
   config.lru_purge_enable = true;
   config.send_wait_timeout = 5;
 
@@ -529,6 +638,8 @@ bool startOta() {
       {.uri = "/ota/challenge", .method = HTTP_GET, .handler = showChallenge, .user_ctx = nullptr},
       {.uri = "/ota/prepare", .method = HTTP_POST, .handler = requestMaintenance, .user_ctx = nullptr},
       {.uri = "/ota/progress", .method = HTTP_GET, .handler = showProgress, .user_ctx = nullptr},
+          {.uri = "/cli", .method = HTTP_POST, .handler = runCliCommand, .user_ctx = nullptr},
+          {.uri = "/diag", .method = HTTP_GET, .handler = showDiagnostics, .user_ctx = nullptr},
       {.uri = "/ota/chunk", .method = HTTP_POST, .handler = receiveChunk, .user_ctx = nullptr},
       {.uri = "/ota/firmware", .method = HTTP_POST, .handler = uploadFirmware, .user_ctx = nullptr},
   };

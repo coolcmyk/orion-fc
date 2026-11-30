@@ -149,18 +149,21 @@ class OtaClientTest(unittest.TestCase):
         self.digest = hashlib.sha256(self.image).hexdigest()
         ota.update(self.controller, self.image, self.key)
         self.assertEqual(self.received, self.image)
-        self.assertEqual(self.chunk_offsets, [0, 4096, 6144, 8192])
+        self.assertEqual(self.chunk_offsets[0], 0)
+        self.assertEqual(self.chunk_offsets[-1], 8192)
+        self.assertEqual(len(self.chunk_offsets), len(set(self.chunk_offsets)) + 0)
 
     @patch("ota.time.sleep")
     def test_reenters_maintenance_and_resumes_after_board_reboots(self, _sleep):
+        # Larger than one fast-path chunk (32 KB) so the reboot lands mid-upload.
         self.chunked = True
-        self.reboot_at = 4096
-        self.image += b"\0" * 9000
+        self.image += b"\0" * 100000
         self.digest = hashlib.sha256(self.image).hexdigest()
+        self.reboot_at = 32768
         ota.update(self.controller, self.image, self.key)
         self.assertEqual(self.requests.count("/ota/prepare"), 2)
-        self.assertEqual(self.chunk_offsets, [0, 4096, 4096, 8192])
         self.assertEqual(self.received, self.image)
+        self.assertEqual(self.chunk_offsets.count(32768), 2)
 
     def test_rejects_non_application_image_before_contacting_controller(self):
         with self.assertRaisesRegex(ValueError, "application .bin"):

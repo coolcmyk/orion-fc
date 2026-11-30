@@ -4,6 +4,7 @@
 // SDIO (ESP-Hosted, exposed to the app as esp_wifi_remote).
 #include "wifi_bridge.h"
 
+#include <errno.h>
 #include <string.h>
 
 #include "esp_event.h"
@@ -22,6 +23,9 @@
 static const char *TAG = "wifi_bridge";
 static EventGroupHandle_t s_events;
 static volatile int s_client = -1;
+static volatile int s_listening = 0;
+static volatile int s_last_err = 0;
+static volatile unsigned s_attempts = 0;
 static volatile bool s_client_done = false;
 
 #define GOT_IP BIT0
@@ -43,48 +47,72 @@ static void on_event(void *arg, esp_event_base_t base, int32_t id, void *data) {
 
 static void tcp_task(void *arg) {
   (void)arg;
-  int srv = socket(AF_INET, SOCK_STREAM, IPPROTO_IP);
-  if (srv < 0) {
-    ESP_LOGE(TAG, "socket failed");
-    vTaskDelete(NULL);
-    return;
-  }
-  int yes = 1;
-  setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
-
-  struct sockaddr_in addr = {
-      .sin_family = AF_INET,
-      .sin_port = htons(MSP_TCP_PORT),
-      .sin_addr.s_addr = htonl(INADDR_ANY),
-  };
-  if (bind(srv, (struct sockaddr *)&addr, sizeof(addr)) != 0 || listen(srv, 1) != 0) {
-    ESP_LOGE(TAG, "bind/listen failed");
-    close(srv);
-    vTaskDelete(NULL);
-    return;
-  }
-  ESP_LOGI(TAG, "listening on %d", MSP_TCP_PORT);
-
+  // Supervisor: the listener must survive socket/bind/accept failures, otherwise
+  // one transient error silences MSP over Wi-Fi until the next reboot.
   for (;;) {
-    struct sockaddr_in peer;
-    socklen_t len = sizeof(peer);
-    int fd = accept(srv, (struct sockaddr *)&peer, &len);
-    if (fd < 0) continue;
-    s_client = fd;
-    s_client_done = false;
-    ESP_LOGI(TAG, "client %s:%d connected", inet_ntoa(peer.sin_addr), ntohs(peer.sin_port));
-
-    // The MSP task owns the socket from here; wait until it reports done.
-    while (!s_client_done && s_client == fd) {
-      vTaskDelay(pdMS_TO_TICKS(50));
+    int srv = socket(AF_INET, SOCK_STREAM, IPPROTO_IP);
+    if (srv < 0) {
+      ESP_LOGE(TAG, "socket failed (%d), retrying", errno);
+      vTaskDelay(pdMS_TO_TICKS(500));
+      continue;
     }
-    ESP_LOGI(TAG, "client disconnected");
-    close(fd);
-    s_client = -1;
+    int yes = 1;
+    setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+
+    struct sockaddr_in addr = {
+        .sin_family = AF_INET,
+        .sin_port = htons(MSP_TCP_PORT),
+        .sin_addr.s_addr = htonl(INADDR_ANY),
+    };
+    if (bind(srv, (struct sockaddr *)&addr, sizeof(addr)) != 0 || listen(srv, 1) != 0) {
+      s_last_err = errno;
+      s_listening = 0;
+      s_attempts++;
+      ESP_LOGW(TAG, "bind/listen failed (%d), recreating", errno);
+      close(srv);
+      vTaskDelay(pdMS_TO_TICKS(500));
+      continue;
+    }
+    s_listening = 1;
+    s_attempts = 0;
+    ESP_LOGI(TAG, "listening on %d", MSP_TCP_PORT);
+
+    for (;;) {
+      struct sockaddr_in peer;
+      socklen_t len = sizeof(peer);
+      int fd = accept(srv, (struct sockaddr *)&peer, &len);
+      if (fd < 0) {
+        s_last_err = errno;
+        s_listening = 0;
+        ESP_LOGW(TAG, "accept failed (%d), recreating listener", errno);
+        vTaskDelay(pdMS_TO_TICKS(100));
+        break;
+      }
+      s_client = fd;
+      s_client_done = false;
+      ESP_LOGI(TAG, "client %s:%d connected", inet_ntoa(peer.sin_addr), ntohs(peer.sin_port));
+
+      // The MSP task owns the socket from here; wait until it reports done.
+      for (uint32_t waited = 0; !s_client_done && s_client == fd; ++waited) {
+        if (waited > 6000) {  // ~5 min: the MSP task is wedged, take the socket back
+          ESP_LOGW(TAG, "MSP task stopped responding, dropping client");
+          break;
+        }
+        vTaskDelay(pdMS_TO_TICKS(50));
+      }
+      ESP_LOGI(TAG, "client disconnected");
+      close(fd);
+      s_client = -1;
+    }
+    close(srv);
   }
 }
 
 int wifi_bridge_client_fd(void) { return s_client; }
+
+int wifi_bridge_listener_state(void) { return s_listening; }
+int wifi_bridge_last_error(void) { return s_last_err; }
+unsigned wifi_bridge_attempts(void) { return s_attempts; }
 
 void wifi_bridge_release_client(void) { s_client_done = true; }
 
@@ -126,5 +154,5 @@ void wifi_bridge_start(void) {
   // unusable for stick input. Keep the radio awake.
   ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_NONE));
 
-  xTaskCreatePinnedToCore(tcp_task, "msp_tcp", 4096, NULL, 12, NULL, 0);
+  xTaskCreatePinnedToCore(tcp_task, "msp_tcp_listen", 6144, NULL, 12, NULL, 0);
 }

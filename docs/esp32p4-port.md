@@ -107,6 +107,27 @@ idf.py build
 idf.py -p /dev/ttyACM0 flash
 ```
 
+### Arming and hovering without a receiver
+
+This build has no RC receiver: input comes from `MSP_SET_RAW_RC`. Arming therefore
+needs a live stick stream, and the CLI grew a `bench` command that injects one from
+inside the control loop:
+
+```bash
+./tools/cli.sh "bench arm"             # AUX1 high, throttle 1000
+./tools/cli.sh "bench throttle 1250"   # first rotation
+./tools/cli.sh "bench throttle 1450"   # hover; the rate PID is in the loop
+./tools/cli.sh "bench disarm"
+./tools/cli.sh "bench stop"
+```
+
+Unlike `mtest` or the Motors tab, this goes through the mixer and rate controller,
+so PID changes are observable. There is no automatic stop: if the host disappears
+the FC holds the last throttle, so step in small increments.
+
+The default ARM condition is AUX1 1300-2100 (`set mode_0 0 4 1300 2100 0 0`). A
+condition with `min >= max` is inactive and will never arm.
+
 ### Wi-Fi firmware updates
 
 The first install uses USB. It updates the bootloader and partition table and

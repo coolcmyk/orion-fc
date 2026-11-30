@@ -179,6 +179,15 @@ struct EmoteState
   uint32_t startMs;
 };
 
+// Host-driven sticks for bench tests: the loop re-injects these through the MSP
+// input source so arming/throttle survive without an external RC stream.
+struct BenchInput
+{
+  uint8_t active = 0;
+  uint16_t ch[16] = {1500, 1500, 1000, 1500, 1000, 1000, 1000, 1000,
+                     1000, 1000, 1000, 1000, 1000, 1000, 1000, 1000};
+};
+
 struct InputState
 {
   size_t channelCount;
@@ -514,6 +523,7 @@ struct ModelState
   BaroState baro;
   GpsState gps;
 
+  BenchInput bench;
   InputState input;
   EmoteState emote;
   FailsafeState failsafe;

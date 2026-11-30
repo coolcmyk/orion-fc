@@ -351,6 +351,7 @@ void FAST_CODE_ATTR GyroSensor::calibrate()
       //_model.state.gyro.bias = VectorFloat();
       _model.state.gyro.biasSamples = 2 * _model.state.gyro.calibrationRate;
       _model.state.gyro.calibrationState = CALIBRATION_UPDATE;
+      _calibrationTicks = 0;
       break;
     case CALIBRATION_UPDATE: {
       auto accel = _model.state.accel.adc.fetch();
@@ -362,7 +363,13 @@ void FAST_CODE_ATTR GyroSensor::calibrate()
         _model.state.gyro.bias += (_model.state.gyro.adc - _model.state.gyro.bias) * _model.state.gyro.biasAlpha;
         _model.state.gyro.biasSamples--;
       }
-      if (_model.state.gyro.biasSamples <= 0) _model.state.gyro.calibrationState = CALIBRATION_APPLY;
+      // A noisy board can never satisfy the stillness test, and a gyro that never
+      // finishes calibrating blocks arming forever. Bound it.
+      const uint32_t limit = _model.state.gyro.calibrationRate * 5;
+      if (_model.state.gyro.biasSamples <= 0 || ++_calibrationTicks > limit)
+      {
+        _model.state.gyro.calibrationState = CALIBRATION_APPLY;
+      }
     }
     break;
     case CALIBRATION_APPLY:
