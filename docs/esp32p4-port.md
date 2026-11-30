@@ -107,6 +107,56 @@ idf.py build
 idf.py -p /dev/ttyACM0 flash
 ```
 
+### Wi-Fi firmware updates
+
+The first install uses USB. It updates the bootloader and partition table and
+adds two OTA slots while keeping the NVS settings, factory app region, and
+storage offsets in place. Use `flash` for this migration without erasing flash.
+
+1. For an existing `sdkconfig`, enable **Enable app rollback support** in
+   the bootloader settings in `idf.py menuconfig`. Fresh builds enable it
+   through `sdkconfig.defaults`.
+2. Run `idf.py -p /dev/ttyACM0 flash` once from `port/idf`.
+3. Generate one key and provision it over USB. Keep the hex key private.
+
+   ```bash
+   (umask 077 && openssl rand -hex 32 > ~/.config/orion-ota.key)
+   (
+     ota_key_binary=$(mktemp)
+     trap 'rm -f "$ota_key_binary"' EXIT
+     xxd -r -p ~/.config/orion-ota.key > "$ota_key_binary"
+     "$IDF_PATH/components/partition_table/parttool.py" --port /dev/ttyACM0 \
+       write_partition --partition-name ota_key --input "$ota_key_binary"
+   )
+   ```
+
+The key remains in its own flash partition across OTA updates. Until provisioned,
+the firmware leaves the OTA service off. Keep the laptop and controller on the
+same Wi-Fi network for updates.
+
+Build the next image, then transmit the application binary from the repository root:
+
+```bash
+python3 tools/find_fc.py
+python3 tools/ota.py <controller-ip> port/idf/build/espfc_p4_port.bin \
+  --key-file ~/.config/orion-ota.key
+```
+
+Add `--slow-link` if the transfer stalls on the P4's hosted Wi-Fi link.
+If a connection drops, the uploader resumes from the last confirmed chunk.
+The controller also checkpoints progress in flash. If it reboots after two
+minutes without progress, the uploader re-enters maintenance and resumes
+from the last saved checkpoint. Rerunning with the same image also resumes it.
+
+Do this on the bench with the controller disarmed and motor tests stopped.
+The updater uses port 8266 and authenticates the reboot request and firmware
+digest with HMAC-SHA256. The image is sent over HTTP, so use a trusted private
+network. The controller reboots into maintenance mode before any image data is
+written. It writes the inactive OTA slot, validates the image, and confirms
+the new slot only after controller initialization and Wi-Fi association.
+The uploader checks that the running image matches the uploaded file. If the
+board changes IP after reboot, find its new address before retrying.
+
 ### Remaining before esp-fc itself runs
 
 1. Port the Arduino-dependent HAL files (`BusI2C`, `BusSPI`, `Gpio`, `Serial`,

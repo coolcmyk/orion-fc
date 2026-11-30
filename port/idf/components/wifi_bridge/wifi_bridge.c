@@ -31,6 +31,7 @@ static void on_event(void *arg, esp_event_base_t base, int32_t id, void *data) {
   if (base == WIFI_EVENT && id == WIFI_EVENT_STA_START) {
     esp_wifi_connect();
   } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
+    xEventGroupClearBits(s_events, GOT_IP);
     s_client = -1;
     esp_wifi_connect();
   } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
@@ -86,6 +87,10 @@ static void tcp_task(void *arg) {
 int wifi_bridge_client_fd(void) { return s_client; }
 
 void wifi_bridge_release_client(void) { s_client_done = true; }
+
+bool wifi_bridge_has_ip(void) {
+  return s_events && (xEventGroupGetBits(s_events) & GOT_IP);
+}
 
 void wifi_bridge_start(void) {
   s_events = xEventGroupCreate();
