@@ -551,13 +551,20 @@ esp_err_t runCliCommand(httpd_req_t* req) {
   MemoryStream stream;
   Espfc::CliCmd cmd;
   Espfc::Stream::Printer printer(stream);
-  for (const char c : std::string("#\n") + command + "\n") {
+  // STX ... LF ... ETX, the same framing the App uses: it opens and closes a
+  // non-interactive CLI session without the banner, without the "leaving CLI"
+  // message, and without setting ARMING_DISABLED_CLI.
+  const char stx = 0x02;
+  cliInstance->process(stx, cmd, printer);
+  for (const char c : std::string(command) + "\n") {
     cliInstance->process(c, cmd, printer);
   }
-  // Leave CLI mode with CTRL-D: it clears ARMING_DISABLED_CLI without the reboot
-  // that the "exit" command triggers.
-  const char ctrlD = 0x04;
-  cliInstance->process(ctrlD, cmd, printer);
+  const char etx = 0x03;
+  cliInstance->process(etx, cmd, printer);
+  // Drop the framing bytes from the response.
+  stream.out.erase(std::remove_if(stream.out.begin(), stream.out.end(),
+                                  [](char c) { return c == 0x02 || c == 0x03; }),
+                   stream.out.end());
   httpd_resp_set_type(req, "text/plain");
   httpd_resp_set_hdr(req, "Cache-Control", "no-store");
   return httpd_resp_send(req, stream.out.data(), stream.out.size());

@@ -1124,6 +1124,7 @@ namespace {
 void handleBench(Espfc::Model& model, Espfc::CliCmd& cmd, Stream::Printer& s)
 {
   auto& bench = model.state.bench;
+  bench.lastCommandMs = millis();
   const char* sub = cmd.args[1];
   if (!sub)
   {

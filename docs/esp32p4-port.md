@@ -122,8 +122,10 @@ inside the control loop:
 ```
 
 Unlike `mtest` or the Motors tab, this goes through the mixer and rate controller,
-so PID changes are observable. There is no automatic stop: if the host disappears
-the FC holds the last throttle, so step in small increments.
+so PID changes are observable. If no bench command arrives for 15 s the FC drops
+the throttle to 1000 and disarms, so a lost host cannot leave motors running.
+`tools/cli.sh` discovers the controller's address (which the hotspot changes) on
+every call unless `HOST` is set.
 
 The default ARM condition is AUX1 1300-2100 (`set mode_0 0 4 1300 2100 0 0`). A
 condition with `min >= max` is inactive and will never arm.

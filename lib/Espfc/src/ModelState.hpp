@@ -184,6 +184,7 @@ struct EmoteState
 struct BenchInput
 {
   uint8_t active = 0;
+  uint32_t lastCommandMs = 0;
   uint16_t ch[16] = {1500, 1500, 1000, 1500, 1000, 1000, 1000, 1000,
                      1000, 1000, 1000, 1000, 1000, 1000, 1000, 1000};
 };

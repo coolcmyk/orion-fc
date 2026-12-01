@@ -68,6 +68,14 @@ int FAST_CODE_ATTR Espfc::update(bool externalTrigger)
   // Bench sticks (CLI "bench"): re-inject each loop so InputMsp never times out.
   if (_model.state.bench.active)
   {
+    // Safety: a lost host must not leave the last throttle running. Disarm and
+    // drop to idle if no bench command arrives for 15 s.
+    if (millis() - _model.state.bench.lastCommandMs > 15000)
+    {
+      _model.state.bench.ch[2] = 1000;
+      _model.state.bench.ch[4] = 1000;
+      _model.state.bench.lastCommandMs = millis();
+    }
     Device::Input::InputMsp::setChannels(_model.state.bench.ch, 16);
   }
 
